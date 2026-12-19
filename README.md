@@ -1,25 +1,11 @@
+# Agentic GitHub PR Reviewer
 
+An AI-powered GitHub Pull Request reviewer. It ships four ways to review a PR: an **Electron Desktop App** (macOS DMG), an **Interactive TUI Dashboard**, a **CLI**, and a **FastMCP stdio Server**, all driven by the local AI agents you already have installed (`claude`, `agy`, or `codex`). The earlier pywebview window is kept as a legacy surface.
 
-
-
-
-
-
-
-An AI-powered GitHub Pull Request reviewer. It ships four ways to review a PR: an **Electron Desktop App** (macOS DMG), an **Interactive TUI Dashboard**, a **CLI**, and an **MCP Server**, all driven by the local AI agents you already have installed (`claude`, `agy`, or `codex`). The earlier pywebview window is kept as a legacy surface.
-
-Fetch PRs, view formatted diffs, generate comprehensive reviews with local AI, and post comments straight back to GitHub without ever handling raw API keys.
+Fetch PRs, view formatted diffs, generate consensus reviews with parallel local AI agents, and post comments straight back to GitHub without ever handling raw API keys.
 
 ## Demo
 https://github.com/user-attachments/assets/1d173ea8-328f-497e-93bd-4ab456627fef
-
-# Agentic GitHub PR Reviewer
-<!--
-  To embed the demo video: open this README in the GitHub web editor
-  (https://github.com/jerrylin-23/gh-pr-reviewer/edit/main/README.md), drag the
-  MP4 into the editor where the line below is, and GitHub will replace it with a
-  hosted https://github.com/user-attachments/assets/... player link.
--->
 
 
 
@@ -69,12 +55,12 @@ functions and do not depend on Electron.
 - **Interactive TUI Dashboard**: Built with [Textual](https://textual.textualize.io/) for high-speed terminal navigation, featuring asynchronous non-blocking workers.
 
 
-- **Council Review Mode**: When multiple AI CLIs are installed, run them in parallel and have one act as a moderator that synthesizes the individual reviews into a single consensus report.
+- **Council Review Mode (Parallel Fan-Out)**: Dispatches installed local AI CLIs in parallel (`ThreadPoolExecutor`) against the unified git diff, handles per-agent quota/timeout failures gracefully with fallback reporting, and runs a moderator pass that verifies findings against the diff, drops false positives, and merges verified findings into a single severity-tagged consensus report (measured **2.2×** wall-time speedup versus sequential 3-agent execution).
 - **Auto-Complete**: Live search and autocomplete for your GitHub repositories and open PRs.
 - **Native GitHub Auth**: Integrates with the `gh` CLI and triggers web-based authentication when needed.
 - **Bring Your Own AI CLI**: Wraps local AI CLIs (such as Anthropic's Claude Code) via subprocess, so you never configure raw API keys or tokens.
-- **MCP Server**: Exposes the PR review tools to MCP-capable clients while keeping GitHub access on your existing `gh` auth.
-- **Safe Workflow**: Fetch and generate reviews locally. Nothing is posted until you explicitly confirm.
+- **FastMCP Server**: Exposes the full PR review pipeline (`mcp.server.fastmcp`) as 9 stdio MCP tools for external agent clients while keeping GitHub access on your existing `gh` auth.
+- **Human-in-the-Loop Safe Workflow**: Fetch and generate reviews locally. Nothing is posted to GitHub until you explicitly confirm (`confirm: true`).
 
 ## Prerequisites
 
