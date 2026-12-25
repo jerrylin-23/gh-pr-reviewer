@@ -11,10 +11,11 @@ import {
   BACKEND_STATE_EVENT,
   IPC_CHANNELS,
   type BackendState,
+  type IpcChannel,
   type PrReviewerApi,
 } from '../shared/contract';
 
-type Invoke = (channel: string, ...args: unknown[]) => Promise<unknown>;
+type Invoke = (channel: IpcChannel, ...args: unknown[]) => Promise<unknown>;
 
 /** Build the exposed API. Exported so tests can check its shape. */
 export function createApi(
@@ -27,7 +28,7 @@ export function createApi(
     latest = state;
   });
 
-  const call = <T>(channel: string, ...args: unknown[]) => invoke(channel, ...args) as Promise<T>;
+  const call = <T>(channel: IpcChannel, ...args: unknown[]) => invoke(channel, ...args) as Promise<T>;
 
   return {
     auth: {
@@ -64,9 +65,9 @@ export function createApi(
         }
         return latest;
       },
-      onBackendState: (listener) => subscribe(listener),
+      onBackendState: subscribe,
     },
-  } as PrReviewerApi;
+  };
 }
 
 const api = createApi(
@@ -80,11 +81,5 @@ const api = createApi(
   },
   { status: 'starting' },
 );
-
-// Pull the real state as soon as the preload loads. A ready event that fired
-// while the page was still loading must not leave the UI stuck on "starting".
-void api.system.refreshBackendState().catch(() => {
-  /* main may not be ready for invokes for a brief moment */
-});
 
 contextBridge.exposeInMainWorld('prReviewer', api);

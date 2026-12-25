@@ -2,13 +2,13 @@
 
 import { useEffect, useRef, useState } from 'react';
 
+import { call } from '../api/client';
 import type { ReviewerState } from '../state/useReviewer';
 import { IconHistory, IconPlus, IconPr, IconRepo, IconSettings } from './Icons';
 
 export interface SidebarProps {
   state: ReviewerState;
   onNewReview: () => void;
-  onSearchRepos: (query: string) => void;
   onSelectRepo: (repo: string) => void;
   onSelectPr: (number: number) => void;
   onOpenSession: (repo: string, number: number) => void;
@@ -19,20 +19,13 @@ export interface SidebarProps {
 export function Sidebar({
   state,
   onNewReview,
-  onSearchRepos,
   onSelectRepo,
   onSelectPr,
   onOpenSession,
   onOpenDiagnostics,
   onResize,
 }: SidebarProps) {
-  const [repoQuery, setRepoQuery] = useState('');
-  const [open, setOpen] = useState(false);
   const drag = useRef<{ startX: number; startWidth: number } | null>(null);
-
-  useEffect(() => {
-    if (state.selectedRepo) setRepoQuery(state.selectedRepo);
-  }, [state.selectedRepo]);
 
   useEffect(() => {
     const onMove = (event: MouseEvent) => {
@@ -74,45 +67,13 @@ export function Sidebar({
         <label className="sidebar__label" htmlFor="repo-input">
           <IconRepo size={12} /> Repository
         </label>
-        <div className="sidebar__field">
-          <input
-            id="repo-input"
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            placeholder={authenticated ? 'owner/repo' : 'Sign in first'}
-            disabled={!authenticated}
-            value={repoQuery}
-            onChange={(event) => {
-              setRepoQuery(event.target.value);
-              setOpen(true);
-              onSearchRepos(event.target.value);
-            }}
-            onFocus={() => {
-              setOpen(true);
-              onSearchRepos(repoQuery);
-            }}
-            onBlur={() => window.setTimeout(() => setOpen(false), 120)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && /^[^\s/]+\/[^\s/]+$/.test(repoQuery.trim())) {
-                setOpen(false);
-                onSelectRepo(repoQuery.trim());
-              }
-            }}
-          />
-          {open && state.repoSuggestions.length > 0 ? (
-            <ul className="suggestions" role="listbox" aria-label="Repository suggestions">
-              {state.repoSuggestions.map((name) => (
-                <li key={name}>
-                  <button type="button" onMouseDown={() => onSelectRepo(name)}>
-                    {name}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          ) : null}
-          {state.searching ? <span className="sidebar__hint">Searching…</span> : null}
-        </div>
+        <RepositoryInput
+          key={state.selectedRepo}
+          initialValue={state.selectedRepo ?? ''}
+          repos={state.repos}
+          disabled={!authenticated}
+          onSelect={onSelectRepo}
+        />
       </div>
 
       <div className="sidebar__section">
@@ -202,5 +163,100 @@ export function Sidebar({
         }}
       />
     </aside>
+  );
+}
+
+const SEARCH_DEBOUNCE_MS = 220;
+
+function RepositoryInput({
+  initialValue,
+  repos,
+  disabled,
+  onSelect,
+}: {
+  initialValue: string;
+  repos: string[];
+  disabled: boolean;
+  onSelect: (repo: string) => void;
+}) {
+  const [repoQuery, setRepoQuery] = useState(initialValue);
+  const [open, setOpen] = useState(false);
+  const [remote, setRemote] = useState<string[] | null>(null);
+  const query = open ? repoQuery.trim() : '';
+  const searching = query.length >= 2 && remote === null;
+
+  useEffect(() => {
+    if (query.length < 2) return;
+    let active = true;
+    const timer = setTimeout(async () => {
+      const result = await call(() => window.prReviewer.repos.search(query));
+      if (active) setRemote(result.ok ? result.value.repos : []);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [query]);
+
+  const suggestions = new Set<string>();
+  if (open) {
+    const lower = query.toLowerCase();
+    for (const repo of repos) {
+      if (!lower || repo.toLowerCase().includes(lower)) suggestions.add(repo);
+      if (suggestions.size === 8) break;
+    }
+    for (const repo of remote ?? []) {
+      suggestions.add(repo);
+      if (suggestions.size === 12) break;
+    }
+  }
+
+  return (
+    <div className="sidebar__field">
+      <input
+        id="repo-input"
+        type="text"
+        autoComplete="off"
+        spellCheck={false}
+        placeholder={disabled ? 'Sign in first' : 'owner/repo'}
+        disabled={disabled}
+        value={repoQuery}
+        onChange={(event) => {
+          setRepoQuery(event.target.value);
+          setOpen(true);
+          if (event.target.value.trim() !== query) setRemote(null);
+        }}
+        onFocus={() => {
+          setOpen(true);
+          setRemote(null);
+        }}
+        onBlur={() => setOpen(false)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && /^[^\s/]+\/[^\s/]+$/.test(repoQuery.trim())) {
+            setOpen(false);
+            onSelect(repoQuery.trim());
+          }
+        }}
+      />
+      {suggestions.size > 0 ? (
+        <ul className="suggestions" role="listbox" aria-label="Repository suggestions">
+          {[...suggestions].map((name) => (
+            <li key={name}>
+              <button
+                type="button"
+                onMouseDown={() => {
+                  setRepoQuery(name);
+                  setOpen(false);
+                  onSelect(name);
+                }}
+              >
+                {name}
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {searching ? <span className="sidebar__hint">Searching…</span> : null}
+    </div>
   );
 }

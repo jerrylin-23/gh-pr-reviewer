@@ -8,7 +8,6 @@ from __future__ import annotations
 import pytest
 
 from gh_pr_reviewer import api_server, service
-from tests.conftest import TEST_TOKEN
 
 
 # ─── Envelope shape ─────────────────────────────────────────────────────────
@@ -81,7 +80,8 @@ def test_read_token_from_env_requires_a_long_token():
         api_server.read_token_from_env({})
     with pytest.raises(SystemExit):
         api_server.read_token_from_env({"PR_REVIEWER_API_TOKEN": "short"})
-    assert api_server.read_token_from_env({"PR_REVIEWER_API_TOKEN": TEST_TOKEN}) == TEST_TOKEN
+    token = "t" * 32
+    assert api_server.read_token_from_env({"PR_REVIEWER_API_TOKEN": token}) == token
 
 
 # ─── Input validation ───────────────────────────────────────────────────────
@@ -148,7 +148,7 @@ def test_malformed_json_is_rejected(client, auth_headers):
 
 
 def test_auth_status_when_authenticated(client, auth_headers, monkeypatch):
-    monkeypatch.setattr(service, "check_gh_auth", lambda: (True, "octocat"))
+    monkeypatch.setattr(service, "check_gh_auth", lambda gh: (True, "octocat"))
     monkeypatch.setattr(service, "resolve_executable", lambda name: "/usr/bin/" + name)
     response = client.get("/api/auth/status", headers=auth_headers)
     assert response.status_code == 200
@@ -158,7 +158,7 @@ def test_auth_status_when_authenticated(client, auth_headers, monkeypatch):
 
 
 def test_github_authentication_failure(client, auth_headers, monkeypatch):
-    monkeypatch.setattr(service, "check_gh_auth", lambda: (False, "You are not logged into any GitHub hosts."))
+    monkeypatch.setattr(service, "check_gh_auth", lambda gh: (False, "You are not logged into any GitHub hosts."))
     monkeypatch.setattr(service, "resolve_executable", lambda name: None)
     response = client.get("/api/auth/status", headers=auth_headers)
     assert response.status_code == 200
@@ -465,12 +465,18 @@ def test_mcp_setup_needs_confirmation(client, auth_headers, monkeypatch):
 
 
 def test_system_health_reports_diagnostics(client, auth_headers, monkeypatch):
-    monkeypatch.setattr(service, "resolve_executable", lambda name: "/usr/bin/gh" if name == "gh" else None)
-    monkeypatch.setattr(service, "check_gh_auth", lambda: (True, "octocat"))
-    monkeypatch.setattr(service, "get_available_providers", lambda: ["claude"])
+    resolved = []
+
+    def resolve(name):
+        resolved.append(name)
+        return f"/usr/bin/{name}" if name in {"gh", "claude"} else None
+
+    monkeypatch.setattr(service, "resolve_executable", resolve)
+    monkeypatch.setattr(service, "gh_auth_status", lambda gh: (True, "octocat"))
     response = client.get("/api/system/health", headers=auth_headers)
     data = response.json()["data"]
-    assert data["executables"] == {"gh": True, "claude": False, "agy": False, "codex": False}
+    assert sorted(resolved) == ["agy", "claude", "codex", "gh"]
+    assert data["executables"] == {"gh": True, "claude": True, "agy": False, "codex": False}
     assert data["githubAuthenticated"] is True
     assert data["providers"] == ["claude"]
 

@@ -15,7 +15,8 @@ import { existsSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import path from 'node:path';
 
-/** The exact child shape `spawn` returns for our stdio configuration. */
+import type { ApiResult, BackendState } from '../shared/contract';
+
 type BackendChild = ChildProcessByStdio<null, Readable, Readable>;
 
 export const TOKEN_HEADER = 'x-pr-reviewer-token';
@@ -23,22 +24,10 @@ export const START_TIMEOUT_MS = 30_000;
 export const STOP_TIMEOUT_MS = 5_000;
 export const REQUEST_TIMEOUT_MS = 360_000;
 
-export interface ApiEnvelope<T> {
-  success: boolean;
-  data: T | null;
-  error: { code: string; message: string } | null;
-}
-
 export interface ReadyLine {
   host: string;
   port: number;
 }
-
-export type BackendState =
-  | { status: 'stopped' }
-  | { status: 'starting' }
-  | { status: 'ready'; port: number }
-  | { status: 'failed'; code: string; message: string };
 
 /** Parse one stdout line from the Python backend. Returns null for noise. */
 export function parseReadyLine(line: string): ReadyLine | null {
@@ -66,10 +55,7 @@ export function parseReadyLine(line: string): ReadyLine | null {
 
 /** Strip anything that looks like the API token before a line reaches a log. */
 export function redact(line: string, token: string): string {
-  if (!token) {
-    return line;
-  }
-  return line.split(token).join('[redacted]');
+  return token ? line.replaceAll(token, '[redacted]') : line;
 }
 
 export interface PythonLocation {
@@ -119,7 +105,7 @@ function findConsoleScript(env: NodeJS.ProcessEnv, exists: (target: string) => b
     '/opt/homebrew/bin',
     '/usr/local/bin',
   ];
-  for (const dir of dirs) {
+  for (const dir of new Set(dirs)) {
     const candidate = path.join(dir, CONSOLE_SCRIPT);
     if (exists(candidate)) {
       return candidate;
@@ -147,6 +133,16 @@ export function resolvePythonLocation(options: ResolveOptions): PythonLocation |
 
   const bundled = path.join(options.resourcesPath, 'backend');
 
+  // A packaged `appPath` is an `app.asar` file, so it is never a usable cwd.
+  const appDir = options.appPath.endsWith('.asar') ? path.dirname(options.appPath) : options.appPath;
+
+  const override = options.env.PR_REVIEWER_PYTHON;
+  const useOverride = override && exists(override);
+  const frozen = path.join(bundled, FROZEN_BACKEND);
+  if (!useOverride && exists(frozen)) {
+    return { command: frozen, args: [], cwd: bundled };
+  }
+
   const ancestors: string[] = [];
   let current = options.appPath;
   for (let depth = 0; depth <= MAX_ANCESTORS; depth += 1) {
@@ -158,19 +154,8 @@ export function resolvePythonLocation(options: ResolveOptions): PythonLocation |
 
   const roots = options.isPackaged ? [bundled, ...ancestors] : [...ancestors, bundled];
   const engineRoots = roots.filter((root) => exists(path.join(root, ...BACKEND_MODULE)));
-
-  // A packaged `appPath` is an `app.asar` file, so it is never a usable cwd.
-  const appDir = options.appPath.endsWith('.asar') ? path.dirname(options.appPath) : options.appPath;
-
-  const override = options.env.PR_REVIEWER_PYTHON;
-  if (override && exists(override)) {
+  if (useOverride) {
     return { command: override, args: MODULE_ARGS, cwd: engineRoots[0] ?? appDir };
-  }
-
-  // A packaged app ships a frozen backend, so it needs no Python on the host.
-  const frozen = path.join(bundled, FROZEN_BACKEND);
-  if (exists(frozen)) {
-    return { command: frozen, args: [], cwd: bundled };
   }
 
   for (const root of engineRoots) {
@@ -187,12 +172,9 @@ export function resolvePythonLocation(options: ResolveOptions): PythonLocation |
     return { command: consoleScript, args: [], cwd: engineRoots[0] ?? path.dirname(consoleScript) };
   }
 
-  for (const root of engineRoots) {
-    for (const python of FALLBACK_PYTHONS) {
-      if (exists(python)) {
-        return { command: python, args: MODULE_ARGS, cwd: root };
-      }
-    }
+  if (engineRoots[0]) {
+    const python = FALLBACK_PYTHONS.find((candidate) => exists(candidate));
+    if (python) return { command: python, args: MODULE_ARGS, cwd: engineRoots[0] };
   }
 
   return null;
@@ -268,8 +250,8 @@ export class PythonBackend {
     }
 
     this.port = ready.port;
-    const healthy = await this.checkHealth();
-    if (!healthy) {
+    const health = await this.request('GET', '/health').catch(() => null);
+    if (!health?.success) {
       return this.fail(
         'BACKEND_UNHEALTHY',
         'The Python backend started but did not answer its health check.',
@@ -360,17 +342,8 @@ export class PythonBackend {
     });
   }
 
-  private async checkHealth(): Promise<boolean> {
-    try {
-      const response = await this.request('GET', '/health');
-      return response.success;
-    } catch {
-      return false;
-    }
-  }
-
   /** Send one typed request to the local backend. */
-  request<T = unknown>(method: 'GET' | 'POST', pathname: string, body?: unknown): Promise<ApiEnvelope<T>> {
+  request<T = unknown>(method: 'GET' | 'POST', pathname: string, body?: unknown): Promise<ApiResult<T>> {
     if (!this.port) {
       return Promise.resolve({
         success: false,
@@ -379,7 +352,7 @@ export class PythonBackend {
       });
     }
 
-    const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body), 'utf8');
+    const payload = body === undefined ? undefined : JSON.stringify(body);
 
     return new Promise((resolve) => {
       const req = httpRequest(
@@ -391,18 +364,18 @@ export class PythonBackend {
           headers: {
             [TOKEN_HEADER]: this.token,
             ...(payload
-              ? { 'content-type': 'application/json', 'content-length': String(payload.byteLength) }
+              ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) }
               : {}),
           },
           timeout: REQUEST_TIMEOUT_MS,
         },
         (res) => {
-          const chunks: Buffer[] = [];
-          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          let text = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => { text += chunk; });
           res.on('end', () => {
-            const text = Buffer.concat(chunks).toString('utf8');
             try {
-              resolve(JSON.parse(text) as ApiEnvelope<T>);
+              resolve(JSON.parse(text) as ApiResult<T>);
             } catch {
               resolve({
                 success: false,
@@ -431,10 +404,7 @@ export class PythonBackend {
         });
       });
 
-      if (payload) {
-        req.write(payload);
-      }
-      req.end();
+      req.end(payload);
     });
   }
 

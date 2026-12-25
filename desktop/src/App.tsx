@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useState } from 'react';
 
 import { AiPanel } from './components/AiPanel';
 import { CommandPalette, type CommandItem } from './components/CommandPalette';
@@ -12,31 +12,22 @@ import { useReviewer } from './state/useReviewer';
 export default function App() {
   const { state, actions } = useReviewer();
   const [copiedFlash, setCopiedFlash] = useState(false);
-  const [focusFile, setFocusFile] = useState<string | null>(null);
 
-  const copyReview = useCallback(async () => {
+  const copyReview = async () => {
     if (!state.review.data) return;
     await navigator.clipboard.writeText(state.review.data.markdown);
     setCopiedFlash(true);
     window.setTimeout(() => setCopiedFlash(false), 1600);
-  }, [state.review.data]);
+  };
 
-  const handleJumpToFile = useCallback(
-    (file: string) => {
-      setFocusFile(file);
-      actions.setWorkspaceTab('diff');
-    },
-    [actions],
-  );
-
-  const commands: CommandItem[] = useMemo(
-    () => [
+  const commands: CommandItem[] = state.commandPaletteOpen
+    ? [
       {
         id: 'generate',
         label: state.review.status === 'ready' ? 'Regenerate review' : 'Generate review',
         hint: '⌘⏎',
         disabled: state.detail.status !== 'ready' || !state.provider || state.review.status === 'loading',
-        run: () => void actions.generateReview(),
+        run: actions.generateReview,
       },
       {
         id: 'post',
@@ -48,7 +39,7 @@ export default function App() {
         id: 'copy',
         label: 'Copy review Markdown',
         disabled: state.review.status !== 'ready',
-        run: () => void copyReview(),
+        run: copyReview,
       },
       {
         id: 'new',
@@ -85,11 +76,10 @@ export default function App() {
         id: 'login',
         label: 'Sign in to GitHub',
         disabled: !!state.auth.data?.authenticated,
-        run: () => void actions.login(),
+        run: actions.login,
       },
-    ],
-    [state, actions, copyReview],
-  );
+    ]
+    : [];
 
   if (state.backend.status === 'failed') {
     return (
@@ -131,9 +121,8 @@ export default function App() {
       <Sidebar
         state={state}
         onNewReview={actions.newReview}
-        onSearchRepos={actions.searchRepos}
-        onSelectRepo={(repo) => void actions.selectRepo(repo)}
-        onSelectPr={(number) => void actions.selectPullRequest(number)}
+        onSelectRepo={actions.selectRepo}
+        onSelectPr={actions.selectPullRequest}
         onOpenSession={(repo, number) => void actions.selectPullRequest(number, repo)}
         onOpenDiagnostics={actions.openDiagnostics}
         onResize={actions.resizeSidebar}
@@ -154,7 +143,7 @@ export default function App() {
             {state.auth.data?.ghInstalled ? (
               <>
                 {' '}
-                <button type="button" className="btn btn--small" onClick={() => void actions.login()}>
+                <button type="button" className="btn btn--small" onClick={actions.login}>
                   Sign in to GitHub
                 </button>
               </>
@@ -165,15 +154,14 @@ export default function App() {
         {copiedFlash ? <p className="notice notice--ok">Review Markdown copied.</p> : null}
 
         <Workspace
+          key={`${state.selectedRepo}#${state.selectedPr}`}
           state={state}
           onOpenExternal={actions.openExternal}
           onTab={actions.setWorkspaceTab}
           onSelectFinding={actions.setSelectedFindingIndex}
           onFilter={actions.setSeverityFilter}
-          onRetry={() => void actions.generateReview()}
+          onRetry={actions.generateReview}
           onShowAiPanel={() => actions.setAiPanelOpen(true)}
-          onJumpToFile={handleJumpToFile}
-          focusFile={focusFile}
         />
       </div>
 
@@ -181,9 +169,9 @@ export default function App() {
         <AiPanel
           state={state}
           onSelectProvider={actions.setProvider}
-          onGenerate={() => void actions.generateReview()}
+          onGenerate={actions.generateReview}
           onPost={actions.requestPost}
-          onCopy={() => void copyReview()}
+          onCopy={copyReview}
           onFilter={actions.setSeverityFilter}
           onClose={() => actions.setAiPanelOpen(false)}
         />
@@ -195,23 +183,24 @@ export default function App() {
         prNumber={state.selectedPr}
         error={state.postError}
         onCancel={actions.cancelPost}
-        onConfirm={() => void actions.confirmPost()}
+        onConfirm={actions.confirmPost}
       />
 
-      <CommandPalette
-        open={state.commandPaletteOpen}
-        state={state}
-        onClose={() => actions.setCommandPaletteOpen(false)}
-        commands={commands}
-      />
+      {state.commandPaletteOpen ? (
+        <CommandPalette
+          state={state}
+          onClose={() => actions.setCommandPaletteOpen(false)}
+          commands={commands}
+        />
+      ) : null}
 
       <DiagnosticsDialog
         open={state.diagnosticsOpen}
         state={state}
         onClose={actions.closeDiagnostics}
-        onLogin={() => void actions.login()}
-        onSetupMcp={() => void actions.setupMcp()}
-        onRefresh={() => void actions.loadDiagnostics()}
+        onLogin={actions.login}
+        onSetupMcp={actions.setupMcp}
+        onRefresh={actions.loadDiagnostics}
       />
     </div>
   );

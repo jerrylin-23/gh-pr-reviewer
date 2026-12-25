@@ -38,7 +38,7 @@ from starlette.routing import Route
 
 from gh_pr_reviewer import service
 
-# ─── Limits and validation ──────────────────────────────────────────────────
+service.inject_common_paths()
 
 TOKEN_HEADER = "x-pr-reviewer-token"
 MAX_DIFF_BYTES = 4 * 1024 * 1024
@@ -165,31 +165,35 @@ async def health(request: Request) -> JSONResponse:
 
 
 async def system_health(request: Request) -> JSONResponse:
-    executables = {
-        name: bool(service.resolve_executable(name))
-        for name in ("gh", "claude", "agy", "codex")
-    }
-    is_authed, info = await run_in_threadpool(service.check_gh_auth)
+    providers = await run_in_threadpool(service.get_available_providers)
+    gh = await run_in_threadpool(service.resolve_executable, "gh")
+    executables = {"gh": bool(gh)}
+    executables.update({
+        config["command"][0]: name in providers
+        for name, config in service.SUPPORTED_PROVIDERS.items()
+    })
+    is_authed, info = await run_in_threadpool(service.gh_auth_status, gh or "gh")
     return ok(
         {
             "status": "ok",
             "pid": os.getpid(),
             "executables": executables,
             "githubAuthenticated": is_authed,
-            "providers": await run_in_threadpool(service.get_available_providers),
+            "providers": providers,
             "detail": info if not is_authed else None,
         }
     )
 
 
 async def auth_status(request: Request) -> JSONResponse:
-    is_authed, info = await run_in_threadpool(service.check_gh_auth)
+    gh = await run_in_threadpool(service.resolve_executable, "gh")
+    is_authed, info = await run_in_threadpool(service.check_gh_auth, gh or "gh")
     return ok(
         {
             "authenticated": is_authed,
             "username": info if is_authed else None,
             "detail": None if is_authed else info,
-            "ghInstalled": bool(service.resolve_executable("gh")),
+            "ghInstalled": bool(gh),
         }
     )
 
