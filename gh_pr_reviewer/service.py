@@ -401,6 +401,8 @@ def call_ai_cli(provider: str, diff_text: str, wrap: bool = True) -> tuple[bool,
             else "Make sure the CLI tool is installed and in your PATH."
         )
         return False, f"{provider} CLI not found.\n{hint}"
+    except OSError as exc:
+        return False, f"{provider} failed to start: {exc}"
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.strip() if exc.stderr else "No details."
         return False, f"{provider} failed (exit {exc.returncode}):\n{stderr}"
@@ -509,7 +511,10 @@ def generate_review(diff_text: str, provider: str, *, progress: Callable[[str], 
         futures = {executor.submit(call_ai_cli, p, prompt, wrap=False): p for p in available}
         for future in concurrent.futures.as_completed(futures):
             name = futures[future]
-            ok, text = future.result()
+            try:
+                ok, text = future.result()
+            except Exception as exc:
+                ok, text = False, str(exc)
             if ok:
                 reviews[name] = text
                 if progress:
@@ -539,7 +544,10 @@ def generate_review(diff_text: str, provider: str, *, progress: Callable[[str], 
         synthesis_input = COUNCIL_PROMPT + "\n\n" + "".join(
             f"### Reviewer: {p}\n\n{r}\n\n---\n\n" for p, r in reviews.items()
         )
-        ok, text = call_ai_cli(candidate, synthesis_input, wrap=False)
+        try:
+            ok, text = call_ai_cli(candidate, synthesis_input, wrap=False)
+        except Exception as exc:
+            ok, text = False, str(exc)
         note = f"> Skipped providers: {skipped_text}\n\n" if failed else ""
         if ok:
             moderator = candidate

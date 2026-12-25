@@ -301,3 +301,50 @@ def test_wrapped_finding_fields_end_at_the_next_field_or_heading():
     assert finding["file"] == "worker.py"
     assert finding["fix"] == "Set a limit"
     assert parsed["summary"] == "Independent summary"
+
+
+def test_call_ai_cli_catches_os_error(monkeypatch):
+    def fake_run(cmd, **kwargs):
+        raise OSError(7, "Argument list too long")
+
+    monkeypatch.setattr(service, "resolve_executable", lambda name: f"/usr/local/bin/{name}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+    ok, error = service.call_ai_cli("antigravity", "large diff")
+    assert ok is False
+    assert "antigravity failed to start" in error
+    assert "Argument list too long" in error
+
+
+def test_council_member_exception_preserves_other_reviews(monkeypatch):
+    monkeypatch.setattr(service, "get_available_providers", lambda: ["claude", "antigravity", "codex"])
+
+    def fake_cli(provider, text, wrap=True):
+        if provider == "antigravity":
+            raise RuntimeError("boom during execution")
+        if text.startswith(service.COUNCIL_PROMPT):
+            return True, "## Decision\n- Status: `Ready`\n\n## Summary\nSynthesized."
+        return True, f"## Decision\n- Status: `Ready`\n\n## Summary\nFrom {provider}."
+
+    monkeypatch.setattr(service, "call_ai_cli", fake_cli)
+    result = service.generate_review("diff", "council")
+    assert result["success"] is True
+    assert sorted(result["participants"]) == ["claude", "codex"]
+    assert result["moderator"] == "claude"
+    assert result["skipped"] == [{"provider": "antigravity", "reason": "boom during execution"}]
+
+
+def test_council_moderator_exception_falls_back_to_individual_reviews(monkeypatch):
+    monkeypatch.setattr(service, "get_available_providers", lambda: ["claude", "codex"])
+
+    def fake_cli(provider, text, wrap=True):
+        if text.startswith(service.COUNCIL_PROMPT):
+            raise RuntimeError("moderator crashed")
+        return True, f"## Decision\n- Status: `Ready`\n\n## Summary\nFrom {provider}."
+
+    monkeypatch.setattr(service, "call_ai_cli", fake_cli)
+    result = service.generate_review("diff", "council")
+    assert result["success"] is True
+    assert result["moderator"] is None
+    assert "Synthesis failed" in result["review"]
+    assert "From claude." in result["review"]
+    assert "From codex." in result["review"]
