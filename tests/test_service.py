@@ -158,7 +158,7 @@ def test_council_partial_failure(monkeypatch):
     def fake_cli(provider, text, wrap=True):
         if provider == "antigravity":
             return False, "agy failed: usage limit reached"
-        if not wrap:
+        if text.startswith(service.COUNCIL_PROMPT):
             return True, "## Decision\n- Status: `Ready`\n\n## Summary\nSynthesized."
         return True, f"## Decision\n- Status: `Ready`\n\n## Summary\nFrom {provider}."
 
@@ -198,7 +198,7 @@ def test_council_synthesis_failure_appends_individual_reviews(monkeypatch):
     monkeypatch.setattr(service, "get_available_providers", lambda: ["claude", "codex"])
 
     def fake_cli(provider, text, wrap=True):
-        if not wrap:
+        if text.startswith(service.COUNCIL_PROMPT):
             return False, "claude timed out (5 min)."
         return True, f"## Decision\n- Status: `Ready`\n\n## Summary\nFrom {provider}."
 
@@ -250,3 +250,101 @@ def test_claude_still_receives_the_prompt_on_stdin(monkeypatch):
     assert captured["input"] is not None
     assert "a diff" in captured["input"]
     assert not any("a diff" in part for part in captured["cmd"])
+
+
+def test_failed_diff_skips_metadata(monkeypatch):
+    def fail_diff(args, repo, **kwargs):
+        assert args == ["pr", "diff", "7"]
+        return False, "no diff"
+
+    monkeypatch.setattr(service, "run_gh", fail_diff)
+    assert service.fetch_pr_details("owner/repo", 7) == {"success": False, "error": "no diff"}
+
+
+def test_council_shares_one_prompt_and_keeps_the_successful_review(monkeypatch):
+    prompts = []
+
+    def review(provider, prompt, wrap):
+        assert not wrap
+        prompts.append(prompt)
+        return (True, "Review") if provider == "codex" else (False, "quota exceeded")
+
+    monkeypatch.setattr(service, "get_available_providers", lambda: ["claude", "codex"])
+    monkeypatch.setattr(service, "call_ai_cli", review)
+    result = service.generate_review("+change", "council")
+    assert len(prompts) == 2 and prompts[0] is prompts[1]
+    assert prompts[0].endswith("```diff\n+change\n```")
+    assert result["participants"] == ["codex"]
+    assert result["moderator"] is None
+    assert result["review"].endswith("\n\nReview")
+    assert result["skipped"] == [{"provider": "claude", "reason": "quota or usage limit"}]
+
+
+def test_wrapped_finding_fields_end_at_the_next_field_or_heading():
+    text = """## Findings
+### [P1] Retry
+- Evidence: First
+  line
+  and another
+- Impact:
+  Blocks a worker
+- File: worker.py:7
+  ignored
+- Fix: Set a limit
+## Summary
+  Independent summary
+"""
+    parsed = service.parse_review_markdown(text)
+    finding = parsed["findings"][0]
+    assert finding["evidence"] == "First line and another"
+    assert finding["impact"] == "Blocks a worker"
+    assert finding["file"] == "worker.py"
+    assert finding["fix"] == "Set a limit"
+    assert parsed["summary"] == "Independent summary"
+
+
+def test_call_ai_cli_catches_os_error(monkeypatch):
+    def fake_run(cmd, **kwargs):
+        raise OSError(7, "Argument list too long")
+
+    monkeypatch.setattr(service, "resolve_executable", lambda name: f"/usr/local/bin/{name}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+    ok, error = service.call_ai_cli("antigravity", "large diff")
+    assert ok is False
+    assert "antigravity failed to start" in error
+    assert "Argument list too long" in error
+
+
+def test_council_member_exception_preserves_other_reviews(monkeypatch):
+    monkeypatch.setattr(service, "get_available_providers", lambda: ["claude", "antigravity", "codex"])
+
+    def fake_cli(provider, text, wrap=True):
+        if provider == "antigravity":
+            raise RuntimeError("boom during execution")
+        if text.startswith(service.COUNCIL_PROMPT):
+            return True, "## Decision\n- Status: `Ready`\n\n## Summary\nSynthesized."
+        return True, f"## Decision\n- Status: `Ready`\n\n## Summary\nFrom {provider}."
+
+    monkeypatch.setattr(service, "call_ai_cli", fake_cli)
+    result = service.generate_review("diff", "council")
+    assert result["success"] is True
+    assert sorted(result["participants"]) == ["claude", "codex"]
+    assert result["moderator"] == "claude"
+    assert result["skipped"] == [{"provider": "antigravity", "reason": "boom during execution"}]
+
+
+def test_council_moderator_exception_falls_back_to_individual_reviews(monkeypatch):
+    monkeypatch.setattr(service, "get_available_providers", lambda: ["claude", "codex"])
+
+    def fake_cli(provider, text, wrap=True):
+        if text.startswith(service.COUNCIL_PROMPT):
+            raise RuntimeError("moderator crashed")
+        return True, f"## Decision\n- Status: `Ready`\n\n## Summary\nFrom {provider}."
+
+    monkeypatch.setattr(service, "call_ai_cli", fake_cli)
+    result = service.generate_review("diff", "council")
+    assert result["success"] is True
+    assert result["moderator"] is None
+    assert "Synthesis failed" in result["review"]
+    assert "From claude." in result["review"]
+    assert "From codex." in result["review"]

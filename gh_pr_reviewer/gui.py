@@ -1,11 +1,4 @@
-"""
-Legacy pywebview desktop window.
-
-The Electron app in `desktop/` is the maintained desktop surface. This module
-is kept so the existing `pr-reviewer-gui` entry point, the PyInstaller spec,
-and `packaging/build-dmg.sh` keep working. All review logic now lives in
-`gh_pr_reviewer.service`, which both surfaces share.
-"""
+"""Legacy pywebview desktop window."""
 
 import os
 import sys
@@ -41,7 +34,8 @@ from gh_pr_reviewer.service import (  # noqa: F401 — re-exported for compatibi
 )
 
 
-# ─── API Class exposed to Javascript ────────────────────────────────────────
+inject_common_paths()
+
 
 class API:
     def __init__(self, repo: str | None = None, pr: str | None = None):
@@ -87,8 +81,6 @@ class API:
         return setup_mcp_config()
 
 
-# ─── Asset Loader helper ────────────────────────────────────────────────────
-
 def get_asset_path(filename):
     """Get absolute path to resource, works for dev and for PyInstaller"""
     if hasattr(sys, '_MEIPASS'):
@@ -96,16 +88,8 @@ def get_asset_path(filename):
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
 
 
-# ─── GUI Entrypoint ──────────────────────────────────────────────────────────
-
 def _set_dock_icon():
-    """Show the custom app icon in the macOS Dock when running from source.
-
-    The packaged .app gets its icon from the bundle's Info.plist (via the
-    PyInstaller --icon flag in build-dmg.sh). When launched from the venv
-    script the process is plain Python, so the Dock falls back to the generic
-    Python rocket. Point NSApplication at AppIcon.icns to restore the logo.
-    """
+    """Source launches need an explicit Dock icon on macOS."""
     if sys.platform != "darwin":
         return
     try:

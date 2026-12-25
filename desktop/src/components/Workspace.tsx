@@ -33,8 +33,6 @@ export function Workspace({
   onFilter,
   onRetry,
   onShowAiPanel,
-  onJumpToFile,
-  focusFile,
 }: {
   state: ReviewerState;
   onOpenExternal: (url: string) => void;
@@ -43,11 +41,12 @@ export function Workspace({
   onFilter: (filter: SeverityFilter) => void;
   onRetry: () => void;
   onShowAiPanel: () => void;
-  onJumpToFile: (file: string) => void;
-  focusFile?: string | null;
 }) {
   const [rawMarkdown, setRawMarkdown] = useState(false);
+  const [focusFile, setFocusFile] = useState<string | null>(null);
   const detail = state.detail;
+  const diff = detail.data?.diff;
+  const files = useMemo(() => (diff === undefined ? [] : splitDiff(diff)), [diff]);
   const review = state.review;
   const meta = detail.data?.metadata;
   const tone = statusTone(state.reviewStatus);
@@ -143,8 +142,8 @@ export function Workspace({
           <DiffViewer
             detail={detail}
             repo={state.selectedRepo}
-            onOpenExternal={onOpenExternal}
-            focusFile={focusFile ?? null}
+            files={files}
+            focusFile={focusFile}
           />
         ) : null}
 
@@ -157,7 +156,10 @@ export function Workspace({
             onSelectFinding={onSelectFinding}
             onFilter={onFilter}
             onRetry={onRetry}
-            onJumpToFile={onJumpToFile}
+            onJumpToFile={(file) => {
+              setFocusFile(file);
+              onTab('diff');
+            }}
           />
         ) : null}
 
@@ -166,7 +168,7 @@ export function Workspace({
         ) : null}
 
         {state.workspaceTab === 'checks' ? (
-          <ChecksWorkspace state={state} />
+          <ChecksWorkspace state={state} files={files.length} />
         ) : null}
       </div>
     </section>
@@ -344,10 +346,9 @@ function ActivityWorkspace({ state }: { state: ReviewerState }) {
   );
 }
 
-function ChecksWorkspace({ state }: { state: ReviewerState }) {
+function ChecksWorkspace({ state, files }: { state: ReviewerState; files: number }) {
   const providers = state.providers.data ?? [];
   const auth = state.auth.data;
-  const files = state.detail.data ? splitDiff(state.detail.data.diff).length : 0;
 
   return (
     <div className="checks">

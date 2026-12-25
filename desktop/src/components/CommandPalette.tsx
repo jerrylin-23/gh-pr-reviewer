@@ -1,6 +1,6 @@
 /** Command palette for common review actions. */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 
 import type { ReviewerState } from '../state/useReviewer';
 import { IconCommand } from './Icons';
@@ -14,12 +14,10 @@ export interface CommandItem {
 }
 
 export function CommandPalette({
-  open,
   state,
   onClose,
   commands,
 }: {
-  open: boolean;
   state: ReviewerState;
   onClose: () => void;
   commands: CommandItem[];
@@ -29,24 +27,10 @@ export function CommandPalette({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const list = q
+    return q
       ? commands.filter((item) => item.label.toLowerCase().includes(q) || item.hint?.toLowerCase().includes(q))
       : commands;
-    return list;
   }, [commands, query]);
-
-  useEffect(() => {
-    if (open) {
-      setQuery('');
-      setActive(0);
-    }
-  }, [open]);
-
-  useEffect(() => {
-    setActive(0);
-  }, [query]);
-
-  if (!open) return null;
 
   return (
     <div
@@ -69,7 +53,10 @@ export function CommandPalette({
             className="command-palette__input"
             placeholder="Run a review command…"
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setActive(0);
+            }}
             onKeyDown={(event) => {
               if (event.key === 'ArrowDown') {
                 event.preventDefault();

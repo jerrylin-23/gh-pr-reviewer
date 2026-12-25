@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { bridge, call } from '../api/client';
+import { call } from '../api/client';
 import { buildActivitySteps, type ActivityStep } from '../lib/activity';
 import { deriveReviewStatus, type ReviewWorkflowStatus } from '../lib/reviewStatus';
 import {
@@ -38,9 +38,7 @@ export interface ReviewSession {
 export interface ReviewerState {
   backend: BackendState;
   auth: Async<AuthStatus>;
-  repos: Async<string[]>;
-  repoSuggestions: string[];
-  searching: boolean;
+  repos: string[];
   selectedRepo: string | null;
   pullRequests: Async<PullRequestSummary[]>;
   selectedPr: number | null;
@@ -64,7 +62,6 @@ export interface ReviewerState {
   reviewStatus: ReviewWorkflowStatus;
 }
 
-const SEARCH_DEBOUNCE_MS = 220;
 const SIDEBAR_MIN = 200;
 const SIDEBAR_MAX = 360;
 const SIDEBAR_DEFAULT = 248;
@@ -84,26 +81,20 @@ function loadSessions(): ReviewSession[] {
 
 function persistSessions(sessions: ReviewSession[]) {
   try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(sessions.slice(0, MAX_SESSIONS)));
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(sessions));
   } catch {
     // Ignore quota / private-mode failures.
   }
 }
 
-function sessionId(repo: string, number: number): string {
-  return `${repo}#${number}`;
-}
-
 export function useReviewer() {
-  const api = bridge();
+  const api = window.prReviewer;
 
   const [backend, setBackend] = useState<BackendState>(
     () => api?.system.backendState() ?? { status: 'starting' },
   );
   const [auth, setAuth] = useState<Async<AuthStatus>>(idle);
-  const [repos, setRepos] = useState<Async<string[]>>(idle);
-  const [repoSuggestions, setRepoSuggestions] = useState<string[]>([]);
-  const [searching, setSearching] = useState(false);
+  const [repos, setRepos] = useState<string[]>([]);
   const [selectedRepo, setSelectedRepo] = useState<string | null>(null);
   const [pullRequests, setPullRequests] = useState<Async<PullRequestSummary[]>>(idle);
   const [selectedPr, setSelectedPr] = useState<number | null>(null);
@@ -124,17 +115,15 @@ export function useReviewer() {
   const [health, setHealth] = useState<Async<SystemHealth>>(idle);
   const [mcp, setMcp] = useState<Async<McpStatus>>(idle);
 
-  const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const searchSeq = useRef(0);
   const generating = useRef(false);
 
   // ── Backend health ────────────────────────────────────────────────────
   useEffect(() => {
     if (!api) return undefined;
-    setBackend(api.system.backendState());
     const unsubscribe = api.system.onBackendState(setBackend);
+    // Recover a ready event sent before the renderer subscribed.
     void api.system.refreshBackendState().then(setBackend).catch(() => {
-      /* bridge may be unavailable in tests that omit refreshBackendState */
+      // A later state event can still complete startup.
     });
     return unsubscribe;
   }, [api]);
@@ -150,9 +139,8 @@ export function useReviewer() {
   }, [api]);
 
   const loadRepos = useCallback(async () => {
-    setRepos(loading);
     const result = await call(() => api.repos.list());
-    setRepos(result.ok ? ready(result.value.repos) : failed(result.error));
+    setRepos(result.ok ? result.value.repos : []);
   }, [api]);
 
   const loadProviders = useCallback(async () => {
@@ -189,11 +177,6 @@ export function useReviewer() {
     }
   }, [auth.status, auth.data?.authenticated, loadRepos]);
 
-  useEffect(() => {
-    if (repos.status !== 'ready' || selectedRepo) return;
-    setRepoSuggestions((current) => (current.length > 0 ? current : (repos.data ?? []).slice(0, 8)));
-  }, [repos.status, repos.data, selectedRepo]);
-
   // ── Authentication ────────────────────────────────────────────────────
   const login = useCallback(async () => {
     const result = await call(() => api.auth.login());
@@ -211,42 +194,6 @@ export function useReviewer() {
     setTimeout(() => void poll(), 3000);
   }, [api, refreshAuth]);
 
-  // ── Repository search ─────────────────────────────────────────────────
-  const searchRepos = useCallback(
-    (query: string) => {
-      const trimmed = query.trim();
-      if (searchTimer.current) clearTimeout(searchTimer.current);
-
-      const local = (repos.data ?? []).filter((name) =>
-        name.toLowerCase().includes(trimmed.toLowerCase()),
-      );
-      setRepoSuggestions(trimmed ? local.slice(0, 8) : (repos.data ?? []).slice(0, 8));
-
-      if (trimmed.length < 2) {
-        setSearching(false);
-        return;
-      }
-
-      setSearching(true);
-      const seq = ++searchSeq.current;
-      searchTimer.current = setTimeout(() => {
-        void call(() => api.repos.search(trimmed)).then((result) => {
-          if (seq !== searchSeq.current) return;
-          setSearching(false);
-          if (!result.ok) return;
-          setRepoSuggestions((current) => {
-            const merged = [...current];
-            for (const name of result.value.repos) {
-              if (!merged.includes(name)) merged.push(name);
-            }
-            return merged.slice(0, 12);
-          });
-        });
-      }, SEARCH_DEBOUNCE_MS);
-    },
-    [api, repos.data],
-  );
-
   const resetLoadedPr = useCallback(() => {
     setDetail(idle);
     setReview(idle);
@@ -259,37 +206,35 @@ export function useReviewer() {
 
   const rememberSession = useCallback((repo: string, number: number, title: string) => {
     setSessions((current) => {
+      const id = `${repo}#${number}`;
       const next: ReviewSession[] = [
-        { id: sessionId(repo, number), repo, number, title, touchedAt: Date.now() },
-        ...current.filter((item) => item.id !== sessionId(repo, number)),
+        { id, repo, number, title, touchedAt: Date.now() },
+        ...current.filter((item) => item.id !== id),
       ].slice(0, MAX_SESSIONS);
       persistSessions(next);
       return next;
     });
   }, []);
 
-  const selectRepo = useCallback(
-    async (repo: string) => {
-      setSelectedRepo(repo);
-      setSelectedPr(null);
-      setRepoSuggestions([]);
-      resetLoadedPr();
-      setPullRequests(loading);
-      const result = await call(() => api.pullRequests.list(repo));
-      setPullRequests(result.ok ? ready(result.value.pullRequests) : failed(result.error));
-    },
-    [api, resetLoadedPr],
-  );
+  const loadPullRequests = useCallback(async (repo: string) => {
+    setSelectedRepo(repo);
+    setPullRequests(loading);
+    const result = await call(() => api.pullRequests.list(repo));
+    setPullRequests(result.ok ? ready(result.value.pullRequests) : failed(result.error));
+  }, [api]);
+
+  const selectRepo = (repo: string) => {
+    setSelectedPr(null);
+    resetLoadedPr();
+    void loadPullRequests(repo);
+  };
 
   const selectPullRequest = useCallback(
     async (number: number, repoOverride?: string) => {
       const repo = repoOverride ?? selectedRepo;
       if (!repo) return;
       if (repoOverride && repoOverride !== selectedRepo) {
-        setSelectedRepo(repoOverride);
-        setPullRequests(loading);
-        const list = await call(() => api.pullRequests.list(repoOverride));
-        setPullRequests(list.ok ? ready(list.value.pullRequests) : failed(list.error));
+        await loadPullRequests(repoOverride);
       }
       setSelectedPr(number);
       resetLoadedPr();
@@ -302,16 +247,15 @@ export function useReviewer() {
         setDetail(failed(result.error));
       }
     },
-    [api, selectedRepo, resetLoadedPr, rememberSession],
+    [api, selectedRepo, loadPullRequests, resetLoadedPr, rememberSession],
   );
 
   const newReview = useCallback(() => {
     setSelectedRepo(null);
     setSelectedPr(null);
     setPullRequests(idle);
-    setRepoSuggestions((repos.data ?? []).slice(0, 8));
     resetLoadedPr();
-  }, [repos.data, resetLoadedPr]);
+  }, [resetLoadedPr]);
 
   // ── Review ────────────────────────────────────────────────────────────
   const generateReview = useCallback(async () => {
@@ -438,71 +382,37 @@ export function useReviewer() {
     generateReview,
   ]);
 
-  const state: ReviewerState = useMemo(
-    () => ({
-      backend,
-      auth,
-      repos,
-      repoSuggestions,
-      searching,
-      selectedRepo,
-      pullRequests,
-      selectedPr,
-      detail,
-      providers,
-      provider,
-      review,
-      postPhase,
-      postError,
-      sessions,
-      severityFilter,
-      selectedFindingIndex,
-      workspaceTab,
-      aiPanelOpen,
-      sidebarWidth,
-      commandPaletteOpen,
-      diagnosticsOpen,
-      health,
-      mcp,
-      activity,
-      reviewStatus,
-    }),
-    [
-      backend,
-      auth,
-      repos,
-      repoSuggestions,
-      searching,
-      selectedRepo,
-      pullRequests,
-      selectedPr,
-      detail,
-      providers,
-      provider,
-      review,
-      postPhase,
-      postError,
-      sessions,
-      severityFilter,
-      selectedFindingIndex,
-      workspaceTab,
-      aiPanelOpen,
-      sidebarWidth,
-      commandPaletteOpen,
-      diagnosticsOpen,
-      health,
-      mcp,
-      activity,
-      reviewStatus,
-    ],
-  );
+  const state: ReviewerState = {
+    backend,
+    auth,
+    repos,
+    selectedRepo,
+    pullRequests,
+    selectedPr,
+    detail,
+    providers,
+    provider,
+    review,
+    postPhase,
+    postError,
+    sessions,
+    severityFilter,
+    selectedFindingIndex,
+    workspaceTab,
+    aiPanelOpen,
+    sidebarWidth,
+    commandPaletteOpen,
+    diagnosticsOpen,
+    health,
+    mcp,
+    activity,
+    reviewStatus,
+  };
 
   return {
     state,
     actions: {
-      refreshAuth,
       login,
-      searchRepos,
       selectRepo,
       selectPullRequest,
       setProvider,

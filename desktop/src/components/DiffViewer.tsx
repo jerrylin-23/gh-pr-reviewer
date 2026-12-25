@@ -1,6 +1,6 @@
 /** Diff viewer for the main workspace. */
 
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useState } from 'react';
 
 import type { Async, PullRequestDetail } from '../types';
 import { EmptyState, ErrorState, Spinner } from './States';
@@ -43,23 +43,18 @@ function lineClass(line: string): string {
   return 'diff__line';
 }
 
-export function DiffViewer({
+export const DiffViewer = memo(function DiffViewer({
+  files,
   detail,
   repo,
   focusFile,
 }: {
   detail: Async<PullRequestDetail>;
   repo: string | null;
-  onOpenExternal?: (url: string) => void;
+  files: DiffFile[];
   focusFile?: string | null;
 }) {
-  const [activeFile, setActiveFile] = useState<string | null>(null);
-
-  const files = useMemo(() => (detail.data ? splitDiff(detail.data.diff) : []), [detail.data]);
-
-  useEffect(() => {
-    if (focusFile) setActiveFile(focusFile);
-  }, [focusFile]);
+  const [activeFile, setActiveFile] = useState(focusFile ?? null);
 
   if (detail.status === 'loading') {
     return (
@@ -141,7 +136,7 @@ export function DiffViewer({
               <h3 className="diff__path">{file.path}</h3>
               <pre className="diff__body">
                 {file.lines.map((line, index) => (
-                  <span key={`${file.path}-${index}`} className={lineClass(line)}>
+                  <span key={index} className={lineClass(line)}>
                     <span className="diff__ln" aria-hidden="true">
                       {index + 1}
                     </span>
@@ -155,4 +150,4 @@ export function DiffViewer({
       </div>
     </div>
   );
-}
+});

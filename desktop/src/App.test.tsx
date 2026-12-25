@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import App from './App';
@@ -68,6 +68,21 @@ describe('repositories and Pull Requests', () => {
     expect(await screen.findByRole('button', { name: 'octocat/world' })).toBeTruthy();
   });
 
+  it('ignores remote search results after the query is cleared', async () => {
+    const api = await renderReady();
+    let finish!: () => void;
+    api.repos.search.mockReturnValueOnce(new Promise((resolve) => {
+      finish = () => resolve(okResult({ repos: ['other/repo'] }));
+    }));
+    const input = screen.getByLabelText('Repository');
+    fireEvent.change(input, { target: { value: 'other' } });
+    await waitFor(() => expect(api.repos.search).toHaveBeenCalledWith('other'));
+    fireEvent.change(input, { target: { value: '' } });
+    await act(async () => finish());
+    expect(screen.queryByText('other/repo')).toBeNull();
+    expect(screen.getByText('octocat/hello')).toBeTruthy();
+  });
+
   it('shows an empty Pull Request state', async () => {
     const api = await renderReady({
       pulls: okResult({ repo: 'octocat/hello', pullRequests: [] }),
@@ -126,6 +141,21 @@ describe('review generation', () => {
     expect(screen.getByText('app/worker.py:42')).toBeTruthy();
     expect(screen.getAllByText('Needs changes').length).toBeGreaterThan(0);
     expect(api.review.generate).toHaveBeenCalledWith({ provider: 'claude', diff: PR_DETAIL.diff });
+  });
+
+  it('opens the file for a finding and counts all diff sections in Checks', async () => {
+    const api = await renderReady({
+      detail: okResult({ ...PR_DETAIL, diff: PR_DETAIL.diff + '\ndiff --git a/b.py b/b.py\n+second' }),
+    });
+    await loadPullRequest(api);
+    fireEvent.click(screen.getByRole('button', { name: 'Generate review' }));
+    fireEvent.click(await screen.findByText('app/worker.py:42'));
+    expect(screen.getByText('app/worker.py')).toBeTruthy();
+    expect(screen.queryByText('+second')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'All files' }));
+    expect(screen.getByText('+second')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Checks' }));
+    expect(screen.getByText('2 file section(s)')).toBeTruthy();
   });
 
   it('falls back to Markdown and warns when parsing failed', async () => {

@@ -1,14 +1,4 @@
-"""
-Shared review service for gh-pr-reviewer desktop surfaces.
-
-This module holds the GitHub, provider, and review logic that the desktop UI
-needs. It was extracted from ``gui.py`` so the same code can serve both the
-legacy pywebview window and the local HTTP API used by the Electron app. It
-imports no UI toolkit, so it stays importable in a headless process.
-
-The CLI (``main.py``), the TUI (``tui.py``), and the MCP server
-(``mcp_server.py``) are unchanged and keep their own entry points.
-"""
+"""GitHub access, review providers, and Council Mode for all entry points."""
 
 from __future__ import annotations
 
@@ -20,47 +10,21 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 
-# ─── Path Injection for GUI Context ──────────────────────────────────────────
+_USER_BINS = [os.path.expanduser(path) for path in ("~/.local/bin", "~/bin", "~/.cargo/bin")]
+_NODE_BINS = [os.path.expanduser(path) for path in ("~/.npm-global/bin", "~/node_modules/.bin")]
+_SYSTEM_BINS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+COMMON_CLI_DIRS = [*_USER_BINS, *_NODE_BINS, *_SYSTEM_BINS]
 
 
 def inject_common_paths() -> None:
-    paths = os.environ.get("PATH", "").split(os.path.pathsep)
-    common_dirs = [
-        os.path.expanduser("~/.local/bin"),
-        os.path.expanduser("~/bin"),
-        os.path.expanduser("~/.cargo/bin"),
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/sbin",
-        os.path.expanduser("~/.npm-global/bin"),
-        os.path.expanduser("~/node_modules/.bin"),
-    ]
-    modified = False
-    for d in common_dirs:
-        if os.path.exists(d) and d not in paths:
-            paths.append(d)
-            modified = True
-    if modified:
-        os.environ["PATH"] = os.path.pathsep.join(paths)
-
-
-inject_common_paths()
-
-COMMON_CLI_DIRS = [
-    os.path.expanduser("~/.local/bin"),
-    os.path.expanduser("~/bin"),
-    os.path.expanduser("~/.cargo/bin"),
-    os.path.expanduser("~/.npm-global/bin"),
-    os.path.expanduser("~/node_modules/.bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    "/usr/bin",
-    "/bin",
-]
+    """GUI launches use system binaries before user-installed Node tools."""
+    paths = os.environ.get("PATH", "").split(os.pathsep)
+    common_dirs = [*_USER_BINS, *_SYSTEM_BINS, "/usr/sbin", "/sbin", *_NODE_BINS]
+    missing = [path for path in common_dirs if path not in paths and os.path.isdir(path)]
+    if missing:
+        os.environ["PATH"] = os.pathsep.join([*paths, *missing])
 
 
 def resolve_executable(executable: str) -> str | None:
@@ -80,10 +44,10 @@ def resolve_executable(executable: str) -> str | None:
             capture_output=True, text=True, timeout=5,
         )
         if result.returncode == 0:
-            candidate = result.stdout.strip().splitlines()[0]
+            candidate = result.stdout.strip().partition("\n")[0]
             if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                 return candidate
-    except (IndexError, FileNotFoundError, subprocess.TimeoutExpired):
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
 
     return None
@@ -93,20 +57,17 @@ def resolve_executable(executable: str) -> str | None:
 
 
 def _gh() -> str:
-    """Resolve the `gh` executable so GUI apps that don't inherit the shell PATH
-    can still find it. Falls back to the bare name (FileNotFoundError is handled
-    by callers) if resolution fails."""
     return resolve_executable("gh") or "gh"
 
 
-def run_gh(args: list[str], repo: str | None = None) -> tuple[bool, str]:
+def run_gh(args: list[str], repo: str | None = None, *, timeout: int = 120) -> tuple[bool, str]:
     """Run a `gh` CLI command. Returns (success, output_or_error)."""
     cmd = [_gh(), *args]
     if repo:
         cmd.extend(["-R", repo])
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, check=True, timeout=120,
+            cmd, capture_output=True, text=True, check=True, timeout=timeout,
         )
         return True, result.stdout.strip()
     except FileNotFoundError:
@@ -119,46 +80,46 @@ def run_gh(args: list[str], repo: str | None = None) -> tuple[bool, str]:
         stderr = exc.stderr.strip() if exc.stderr else "No details."
         return False, f"gh failed (exit {exc.returncode}):\n{stderr}"
     except subprocess.TimeoutExpired:
-        return False, "gh command timed out (120s). Check your connection."
+        return False, f"gh command timed out ({timeout}s). Check your connection."
 
 
-def check_gh_auth() -> tuple[bool, str]:
-    """Check if gh is authenticated. Returns (is_authed, username_or_error)."""
+def gh_auth_status(gh: str = "gh") -> tuple[bool, str]:
+    """Check credentials without requesting the GitHub user profile."""
     try:
-        result = subprocess.run(
-            [_gh(), "auth", "status"],
-            capture_output=True, text=True, timeout=10,
-        )
-        output = result.stdout + result.stderr
-        if result.returncode == 0:
-            try:
-                user_result = subprocess.run(
-                    [_gh(), "api", "user", "--jq", ".login"],
-                    capture_output=True, text=True, check=True, timeout=10,
-                )
-                username = user_result.stdout.strip()
-                if username:
-                    return True, username
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                pass
-            return True, "authenticated"
-        return False, output.strip()
+        result = subprocess.run([gh, "auth", "status"], capture_output=True, text=True, timeout=10)
     except FileNotFoundError:
         return False, "gh CLI not installed"
     except subprocess.TimeoutExpired:
         return False, "Auth check timed out"
 
+    output = result.stdout + result.stderr
+    if result.returncode:
+        return False, output.strip()
+    account = re.search(r"Logged in to .*? account (\S+)", output)
+    return True, account.group(1).strip("()") if account else "authenticated"
+
+
+def get_gh_username(gh: str = "gh") -> str | None:
+    try:
+        result = subprocess.run(
+            [gh, "api", "user", "--jq", ".login"],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+        return result.stdout.strip() or None
+    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+
+
+def check_gh_auth(gh: str | None = None) -> tuple[bool, str]:
+    gh = gh or _gh()
+    ok, info = gh_auth_status(gh)
+    if not ok:
+        return False, info
+    return True, get_gh_username(gh) or "authenticated"
+
 
 def run_gh_login() -> tuple[bool, str]:
-    """Kick off the interactive `gh auth login --web` flow without blocking the UI.
-
-    `gh auth login --web` needs a TTY to display the one-time code and wait for
-    the user. Running it via `subprocess.run` from the GUI (no terminal attached)
-    hangs silently — the user can neither see the code nor press Enter. Instead we
-    launch it in the user's terminal as a detached process and let the frontend
-    poll `check_auth` until the login completes. Returns (is_authed, message);
-    is_authed is False here because login finishes asynchronously.
-    """
+    """Open login in a terminal so the user can see the one-time code."""
     gh = resolve_executable("gh")
     if not gh:
         return False, "GitHub CLI (gh) not installed. See https://cli.github.com"
@@ -173,8 +134,6 @@ def run_gh_login() -> tuple[bool, str]:
             )
             subprocess.Popen(["osascript", "-e", script])
         else:
-            # Detached so it never blocks the GUI thread; the user completes it
-            # in whatever terminal/browser the flow opens.
             subprocess.Popen([gh, "auth", "login", "--web"])
         return False, (
             "Opened the GitHub sign-in flow in a terminal. Complete it there — "
@@ -184,63 +143,43 @@ def run_gh_login() -> tuple[bool, str]:
         return False, f"Could not launch GitHub login: {exc}"
 
 
-def fetch_user_repos(limit: int = 200) -> list[str]:
-    """Fetch the authenticated user's repos via `gh repo list`."""
-    try:
-        result = subprocess.run(
-            [_gh(), "repo", "list", "--json", "nameWithOwner", "--limit", str(limit)],
-            capture_output=True, text=True, check=True, timeout=30,
-        )
-        repos = json.loads(result.stdout)
-        return [r["nameWithOwner"] for r in repos]
-    except (FileNotFoundError, subprocess.CalledProcessError,
-            subprocess.TimeoutExpired, json.JSONDecodeError, KeyError):
+def _gh_list(args: list[str], fields: str, limit: int, timeout: int) -> list[dict]:
+    ok, output = run_gh([*args, "--json", fields, "--limit", str(limit)], timeout=timeout)
+    if not ok:
         return []
+    try:
+        return json.loads(output)
+    except json.JSONDecodeError:
+        return []
+
+
+def _repo_names(args: list[str], field: str, limit: int, timeout: int) -> list[str]:
+    try:
+        return [repo[field] for repo in _gh_list(args, field, limit, timeout)]
+    except KeyError:
+        return []
+
+
+def fetch_user_repos(limit: int = 200) -> list[str]:
+    return _repo_names(["repo", "list"], "nameWithOwner", limit, timeout=30)
 
 
 def search_repos(query: str, limit: int = 10) -> list[str]:
-    """Search public GitHub repos matching a query via `gh search repos`."""
     if not query or len(query.strip()) < 2:
         return []
-    try:
-        result = subprocess.run(
-            [
-                _gh(), "search", "repos", query.strip(),
-                "--json", "fullName",
-                "--limit", str(limit),
-            ],
-            capture_output=True, text=True, check=True, timeout=15,
-        )
-        repos = json.loads(result.stdout)
-        return [r["fullName"] for r in repos]
-    except (FileNotFoundError, subprocess.CalledProcessError,
-            subprocess.TimeoutExpired, json.JSONDecodeError, KeyError):
-        return []
+    return _repo_names(["search", "repos", query.strip()], "fullName", limit, timeout=15)
 
 
-def fetch_open_prs(repo: str, limit: int = 30) -> list[dict]:
-    """
-    Fetch open PRs for a repo via `gh pr list`.
-    Returns list of dicts with number, title, author.
-    """
-    try:
-        result = subprocess.run(
-            [
-                _gh(), "pr", "list",
-                "-R", repo,
-                "--state", "open",
-                "--json", "number,title,author",
-                "--limit", str(limit),
-            ],
-            capture_output=True, text=True, check=True, timeout=20,
-        )
-        return json.loads(result.stdout)
-    except (FileNotFoundError, subprocess.CalledProcessError,
-            subprocess.TimeoutExpired, json.JSONDecodeError):
-        return []
+def fetch_open_prs(repo: str, limit: int = 30, *, include_branch: bool = False) -> list[dict]:
+    fields = "number,title,author,headRefName" if include_branch else "number,title,author"
+    return _gh_list(["pr", "list", "-R", repo, "--state", "open"], fields, limit, timeout=20)
 
 
-def fetch_pr_metadata(pr_number: int, repo: str | None = None) -> tuple[bool, dict | str]:
+def fetch_pr_diff(pr_number: int | str, repo: str | None = None, *, timeout: int = 120) -> tuple[bool, str]:
+    return run_gh(["pr", "diff", str(pr_number)], repo, timeout=timeout)
+
+
+def fetch_pr_metadata(pr_number: int | str, repo: str | None = None) -> tuple[bool, dict | str]:
     """Fetch PR metadata via `gh pr view`."""
     ok, out = run_gh(
         ["pr", "view", str(pr_number),
@@ -257,14 +196,17 @@ def fetch_pr_metadata(pr_number: int, repo: str | None = None) -> tuple[bool, di
 
 def fetch_pr_details(repo: str, pr_num: int | str) -> dict:
     """Fetch metadata and diff for one PR. Returns the desktop payload shape."""
-    ok_meta, meta = fetch_pr_metadata(pr_num, repo)
-    ok_diff, diff = run_gh(["pr", "diff", str(pr_num)], repo)
-
+    ok_diff, diff = fetch_pr_diff(pr_num, repo)
     if not ok_diff:
         return {"success": False, "error": diff}
 
-    if ok_meta and isinstance(meta, dict):
-        metadata = {
+    ok_meta, meta = fetch_pr_metadata(pr_num, repo)
+    if not ok_meta or not isinstance(meta, dict):
+        meta = {"title": f"PR #{pr_num}", "author": {"login": "unknown"}}
+
+    return {
+        "success": True,
+        "metadata": {
             "title": meta.get("title", ""),
             "author": meta.get("author", {}).get("login", ""),
             "additions": meta.get("additions", 0),
@@ -275,21 +217,8 @@ def fetch_pr_details(repo: str, pr_num: int | str) -> dict:
             "headRefName": meta.get("headRefName", ""),
             "baseRefName": meta.get("baseRefName", ""),
             "diff": diff,
-        }
-    else:
-        metadata = {
-            "title": f"PR #{pr_num}",
-            "author": "unknown",
-            "additions": 0,
-            "deletions": 0,
-            "changedFiles": 0,
-            "url": "",
-            "state": "",
-            "headRefName": "",
-            "baseRefName": "",
-            "diff": diff,
-        }
-    return {"success": True, "metadata": metadata}
+        },
+    }
 
 
 # ─── AI Helper ──────────────────────────────────────────────────────────────
@@ -425,28 +354,25 @@ Here are the reviews from the council members:
 """
 
 
-def call_ai_cli(provider: str, diff_text: str, wrap: bool = True) -> tuple[bool, str]:
-    """Send a prompt to a supported local AI CLI via subprocess.
+def _review_prompt(diff_text: str) -> str:
+    return f"{REVIEW_PROMPT}```diff\n{diff_text}\n```"
 
-    When ``wrap`` is True (the default), ``diff_text`` is treated as a raw diff
-    and wrapped in the standard review prompt + diff fence. Pass ``wrap=False``
-    to send ``diff_text`` verbatim — used for council synthesis, where the input
-    is already a complete moderator prompt and must not be re-wrapped as a diff.
-    """
+
+def call_ai_cli(provider: str, diff_text: str, wrap: bool = True) -> tuple[bool, str]:
+    """Use wrap=False when the caller supplies a complete prompt."""
     if provider not in SUPPORTED_PROVIDERS:
         return False, (
             f"{provider} is not configured as a supported non-interactive provider.\n"
             "Use Claude, Antigravity, or Codex, or add a provider-specific command adapter first."
         )
 
-    full_prompt = REVIEW_PROMPT + f"```diff\n{diff_text}\n```" if wrap else diff_text
     configured_cmd = SUPPORTED_PROVIDERS[provider]["command"]
     executable = resolve_executable(configured_cmd[0])
     if not executable:
         return False, f"{provider} CLI not found. Expected executable: {configured_cmd[0]}"
     cmd = [executable, *configured_cmd[1:]]
 
-    # Most CLIs read the prompt from stdin. Some take it as the last argument.
+    full_prompt = _review_prompt(diff_text) if wrap else diff_text
     if SUPPORTED_PROVIDERS[provider].get("prompt_via") == "arg":
         cmd.append(full_prompt)
         stdin_text = None
@@ -475,6 +401,8 @@ def call_ai_cli(provider: str, diff_text: str, wrap: bool = True) -> tuple[bool,
             else "Make sure the CLI tool is installed and in your PATH."
         )
         return False, f"{provider} CLI not found.\n{hint}"
+    except OSError as exc:
+        return False, f"{provider} failed to start: {exc}"
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.strip() if exc.stderr else "No details."
         return False, f"{provider} failed (exit {exc.returncode}):\n{stderr}"
@@ -500,25 +428,18 @@ def extract_review_markdown(output: str) -> str:
 
 def looks_like_raw_diff(output: str) -> bool:
     """Detect provider failures that echo the input diff back to the UI."""
-    lines = output.splitlines()
-    if not lines:
-        return False
-
     if output.lstrip().startswith("diff --git"):
         return True
+    if "## Findings" in output or "## Decision" in output:
+        return False
 
-    diff_markers = 0
-    for line in lines:
-        if (
-            line.startswith("diff --git")
-            or line.startswith("@@")
-            or line.startswith("+++ ")
-            or line.startswith("--- ")
-        ):
-            diff_markers += 1
-
-    has_review_shape = "## Findings" in output or "## Decision" in output
-    return not has_review_shape and diff_markers >= 5
+    markers = 0
+    for line in output.splitlines():
+        if line.startswith(("diff --git", "@@", "+++ ", "--- ")):
+            markers += 1
+            if markers == 5:
+                return True
+    return False
 
 
 def summarize_provider_error(error: str) -> str:
@@ -534,8 +455,7 @@ def summarize_provider_error(error: str) -> str:
         return "timeout"
     if "raw diff" in text:
         return "returned raw diff"
-    first_line = error.strip().splitlines()[0] if error.strip() else "unknown error"
-    return first_line[:90]
+    return error.strip()[:90].partition("\n")[0] or "unknown error"
 
 
 def format_skipped_providers(failed: dict[str, str]) -> str:
@@ -553,135 +473,111 @@ def _skipped_list(failed: dict[str, str]) -> list[dict[str, str]]:
     ]
 
 
-def generate_review(diff_text: str, provider: str) -> dict:
-    """Run one provider, or the full council, over ``diff_text``.
-
-    Returns the desktop payload: ``{"success": bool, "review": str, ...}``.
-    The Markdown in ``review`` is unchanged from the previous GUI behaviour;
-    ``participants``, ``moderator``, and ``skipped`` are added so the UI can
-    show council state without parsing the Markdown header.
-    """
-    if provider == "council":
-        available = get_available_providers()
-        if not available:
-            return {
-                "success": False,
-                "error": "No supported AI CLIs (claude, agy, codex) found in your PATH.",
-            }
-
-        if len(available) == 1:
-            single_provider = available[0]
-            ok, review = call_ai_cli(single_provider, diff_text)
-            if not ok:
-                return {"success": False, "error": review}
-            review = (
-                f"> **Note:** Council Mode requested, but only `{single_provider}` "
-                "was found. Running single review.\n\n"
-            ) + review
-            return {
-                "success": True,
-                "review": review,
-                "provider": provider,
-                "participants": [single_provider],
-                "moderator": None,
-                "skipped": [],
-            }
-
-        # Run reviews in parallel
-        reviews: dict[str, str] = {}
-        failed: dict[str, str] = {}
-
-        def run_one(p):
-            ok, res = call_ai_cli(p, diff_text)
-            return p, ok, res
-
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            futures = [executor.submit(run_one, p) for p in available]
-            for future in concurrent.futures.as_completed(futures):
-                p, ok, res = future.result()
-                if ok:
-                    reviews[p] = res
-                else:
-                    failed[p] = res
-
-        if not reviews:
-            return {
-                "success": False,
-                "error": "All council reviewers failed to generate reviews.",
-                "skipped": _skipped_list(failed),
-            }
-
-        if len(reviews) == 1:
-            p, r = next(iter(reviews.items()))
-            skipped = format_skipped_providers(failed)
-            note = f"> **Council Mode:** only `{p}` succeeded."
-            if skipped:
-                note += f" Skipped providers: {skipped}."
-            return {
-                "success": True,
-                "review": note + "\n\n" + r,
-                "provider": provider,
-                "participants": [p],
-                "moderator": None,
-                "skipped": _skipped_list(failed),
-            }
-
-        # Synthesize using a provider that already completed successfully.
-        moderator = next(p for p in available if p in reviews)
-        synthesis_input = COUNCIL_PROMPT + "\n\n"
-        for p, r in reviews.items():
-            synthesis_input += f"### Reviewer: {p}\n\n{r}\n\n---\n\n"
-
-        ok, final_review = call_ai_cli(moderator, synthesis_input, wrap=False)
-        if ok:
-            participants = ", ".join([f"`{p}`" for p in reviews])
-            header = (
-                "> **Council Review Consensus**\n"
-                f"> Generated by: {participants} | Synthesized by: `{moderator}`\n\n"
-            )
-            if failed:
-                header += f"> Skipped providers: {format_skipped_providers(failed)}\n\n"
-            return {
-                "success": True,
-                "review": header + final_review,
-                "provider": provider,
-                "participants": list(reviews),
-                "moderator": moderator,
-                "skipped": _skipped_list(failed),
-            }
-
-        fallback = "> **Note:** Synthesis failed. Appending individual reviews:\n\n"
-        if failed:
-            fallback += f"> Skipped providers: {format_skipped_providers(failed)}\n\n"
-        for p, r in reviews.items():
-            fallback += f"## Reviewer: {p}\n\n{r}\n\n"
+def generate_review(diff_text: str, provider: str, *, progress: Callable[[str], None] | None = None) -> dict:
+    available = get_available_providers() if provider == "council" else [provider]
+    if not available:
         return {
-            "success": True,
-            "review": fallback,
-            "provider": provider,
-            "participants": list(reviews),
-            "moderator": None,
-            "skipped": _skipped_list(failed),
+            "success": False,
+            "error": "No supported AI CLIs (claude, agy, codex) found in your PATH.",
         }
 
-    ok, review = call_ai_cli(provider, diff_text)
-    if not ok:
-        return {"success": False, "error": review}
+    if len(available) == 1:
+        single = available[0]
+        if progress and provider == "council":
+            progress(f"Only {single} CLI is installed. Running single review.")
+        ok, review = call_ai_cli(single, diff_text)
+        if not ok:
+            return {"success": False, "error": review}
+        if provider == "council":
+            review = (
+                f"> **Note:** Council Mode requested, but only `{single}` "
+                "was found. Running single review.\n\n"
+            ) + review
+        return {
+            "success": True,
+            "review": review,
+            "provider": provider,
+            "participants": available,
+            "moderator": None,
+            "skipped": [],
+        }
+
+    if progress:
+        progress(f"Invoking council members in parallel: {', '.join(available)}…")
+    reviews: dict[str, str] = {}
+    failed: dict[str, str] = {}
+    prompt = _review_prompt(diff_text)
+    with concurrent.futures.ThreadPoolExecutor() as executor:
+        futures = {executor.submit(call_ai_cli, p, prompt, wrap=False): p for p in available}
+        for future in concurrent.futures.as_completed(futures):
+            name = futures[future]
+            try:
+                ok, text = future.result()
+            except Exception as exc:
+                ok, text = False, str(exc)
+            if ok:
+                reviews[name] = text
+                if progress:
+                    progress(f"✔ Reviewer {name} completed successfully.")
+            else:
+                failed[name] = text
+                if progress:
+                    progress(f"✗ Reviewer {name} failed: {text}")
+
+    skipped = _skipped_list(failed)
+    if not reviews:
+        return {
+            "success": False,
+            "error": "All council reviewers failed to generate reviews.",
+            "skipped": skipped,
+        }
+
+    moderator = None
+    skipped_text = format_skipped_providers(failed)
+    if len(reviews) == 1:
+        name, text = next(iter(reviews.items()))
+        review = f"> **Council Mode:** only `{name}` succeeded. Skipped providers: {skipped_text}.\n\n{text}"
+    else:
+        candidate = next(p for p in available if p in reviews)
+        if progress:
+            progress(f"Synthesizing reviews using {candidate} as Moderator…")
+        synthesis_input = COUNCIL_PROMPT + "\n\n" + "".join(
+            f"### Reviewer: {p}\n\n{r}\n\n---\n\n" for p, r in reviews.items()
+        )
+        try:
+            ok, text = call_ai_cli(candidate, synthesis_input, wrap=False)
+        except Exception as exc:
+            ok, text = False, str(exc)
+        note = f"> Skipped providers: {skipped_text}\n\n" if failed else ""
+        if ok:
+            moderator = candidate
+            participants = ", ".join(f"`{p}`" for p in reviews)
+            review = (
+                "> **Council Review Consensus**\n"
+                f"> Generated by: {participants} | Synthesized by: `{moderator}`\n\n"
+                f"{note}{text}"
+            )
+        else:
+            if progress:
+                progress(f"Warning: Synthesis failed ({text}). Appending individual reviews.")
+            review = "> **Note:** Synthesis failed. Appending individual reviews:\n\n" + note
+            review += "".join(f"## Reviewer: {p}\n\n{r}\n\n" for p, r in reviews.items())
+
     return {
         "success": True,
         "review": review,
         "provider": provider,
-        "participants": [provider],
-        "moderator": None,
-        "skipped": [],
+        "participants": list(reviews),
+        "moderator": moderator,
+        "skipped": skipped,
     }
 
 
-def post_review(repo: str, pr_num: int | str, review_text: str) -> dict:
+def post_review(repo: str | None, pr_num: int | str, review_text: str, *, timeout: int = 120) -> dict:
     """Post a review body to GitHub as a PR comment."""
     ok, result = run_gh(
         ["pr", "review", str(pr_num), "--comment", "--body", review_text],
-        repo=repo,
+        repo=repo, timeout=timeout,
     )
     if ok:
         return {"success": True}
@@ -696,13 +592,7 @@ _DECISION_FIELDS = {
     "main reason": "main_reason",
 }
 
-_FINDING_FIELDS = {
-    "file": "file",
-    "line": "line",
-    "evidence": "evidence",
-    "impact": "impact",
-    "fix": "fix",
-}
+_WRAPPED_FIELDS = {"evidence", "impact", "fix"}
 
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.*)$")
 _FIELD_RE = re.compile(r"^[-*]\s*\*{0,2}([A-Za-z ]{2,20})\*{0,2}\s*:\s*(.*)$")
@@ -722,20 +612,8 @@ def _clean_inline(value: str) -> str:
 
 
 def parse_review_markdown(markdown: str) -> dict | None:
-    """Parse a review in the house Markdown shape into a structured model.
-
-    Returns ``None`` when the text does not carry a Decision or Findings
-    section, which tells the UI to fall back to sanitized Markdown rendering.
-    """
-    if not markdown or not markdown.strip():
-        return None
-
-    lines = markdown.splitlines()
-    if not any(
-        _HEADING_RE.match(line) and _HEADING_RE.match(line).group(2).strip().lower()
-        in {"decision", "findings", "summary"}
-        for line in lines
-    ):
+    """Return None for unstructured reviews so the UI can render Markdown."""
+    if not markdown:
         return None
 
     decision: dict[str, str | None] = {"status": None, "risk": None, "main_reason": None}
@@ -744,9 +622,9 @@ def parse_review_markdown(markdown: str) -> dict | None:
 
     section: str | None = None
     current: dict | None = None
-    current_field: str | None = None
+    continuation: list[str] | None = None
 
-    for line in lines:
+    for line in markdown.splitlines():
         heading = _HEADING_RE.match(line)
         if heading:
             level = len(heading.group(1))
@@ -755,7 +633,7 @@ def parse_review_markdown(markdown: str) -> dict | None:
             if level <= 2 and lowered in {"decision", "findings", "summary"}:
                 section = lowered
                 current = None
-                current_field = None
+                continuation = None
                 continue
             if section == "findings" and level >= 3:
                 priority_match = _PRIORITY_RE.match(title)
@@ -775,12 +653,12 @@ def parse_review_markdown(markdown: str) -> dict | None:
                     "fix": None,
                 }
                 findings.append(current)
-                current_field = None
+                continuation = None
                 continue
             # Any other heading ends the tracked sections.
             section = None
             current = None
-            current_field = None
+            continuation = None
             continue
 
         if section == "decision":
@@ -795,34 +673,32 @@ def parse_review_markdown(markdown: str) -> dict | None:
             field = _FIELD_RE.match(line)
             if field:
                 key = field.group(1).strip().lower()
-                mapped = _FINDING_FIELDS.get(key)
-                if mapped:
-                    value = _clean_inline(field.group(2))
-                    if mapped == "file":
-                        file_line = _FILE_LINE_RE.match(value)
-                        if file_line:
-                            current["file"] = file_line.group("path")
-                            current["line"] = int(file_line.group("line"))
-                        else:
-                            current["file"] = value
-                    elif mapped == "line":
-                        digits = re.search(r"\d+", value)
-                        current["line"] = int(digits.group()) if digits else None
+                continuation = None
+                value = _clean_inline(field.group(2))
+                if key == "file":
+                    file_line = _FILE_LINE_RE.match(value)
+                    if file_line:
+                        current["file"] = file_line.group("path")
+                        current["line"] = int(file_line.group("line"))
                     else:
-                        current[mapped] = value
-                    current_field = mapped
-                else:
-                    current_field = None
-            elif current_field and line.strip() and line.startswith((" ", "\t")):
-                # Continuation line for a wrapped field value.
-                if current_field in {"evidence", "impact", "fix"}:
-                    current[current_field] = (
-                        f"{current[current_field]} {line.strip()}".strip()
-                    )
+                        current["file"] = value
+                elif key == "line":
+                    digits = re.search(r"\d+", value)
+                    current["line"] = int(digits.group()) if digits else None
+                elif key in _WRAPPED_FIELDS:
+                    continuation = [value]
+                    current[key] = continuation
+            elif continuation is not None and line.startswith((" ", "\t")) and line.strip():
+                continuation.append(line.strip())
             continue
 
         if section == "summary":
             summary_lines.append(line)
+
+    for finding in findings:
+        for key in _WRAPPED_FIELDS:
+            if finding[key] is not None:
+                finding[key] = " ".join(finding[key]).strip()
 
     summary = "\n".join(summary_lines).strip() or None
 

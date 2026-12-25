@@ -29,8 +29,3 @@ export async function call<T>(operation: () => Promise<ApiResult<T>>): Promise<O
   }
   return { ok: false, error: envelope.error ?? UNKNOWN };
 }
-
-/** The bridge, or a clear failure if the preload did not load. */
-export function bridge() {
-  return window.prReviewer;
-}

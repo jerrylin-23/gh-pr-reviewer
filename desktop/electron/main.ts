@@ -1,10 +1,3 @@
-/**
- * Electron main process.
- *
- * Responsibilities: own the Python backend lifecycle, own the window, apply the
- * security policy, and register the typed IPC channels. Nothing else.
- */
-
 import { app, BrowserWindow, ipcMain, shell } from 'electron';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,8 +48,6 @@ function createWindow(): BrowserWindow {
     },
   });
 
-  attachWindowGuards(window.webContents, { devServerOrigin: DEV_SERVER_URL }, shell);
-
   window.once('ready-to-show', () => window.show());
 
   // If the backend became ready before the renderer subscribed, push again.
@@ -91,12 +82,8 @@ async function bootstrap(): Promise<void> {
 
   registerIpcHandlers(ipcMain, backend, shell);
 
-  // Start the engine before the window so the first paint is less likely to
-  // race the ready event. The did-finish-load and preload refresh cover the rest.
-  const state = await backend.start();
-
+  await backend.start();
   mainWindow = createWindow();
-  broadcastBackendState(state);
 }
 
 async function shutdown(): Promise<void> {
@@ -121,6 +108,7 @@ if (!app.requestSingleInstanceLock()) {
     }
   });
 
+  // Install guards once per WebContents, including the main window.
   app.on('web-contents-created', (_event, contents) => {
     attachWindowGuards(contents, { devServerOrigin: DEV_SERVER_URL }, shell);
   });

@@ -7,8 +7,8 @@
  * renderer.
  */
 
-import { IPC_CHANNELS } from '../shared/contract';
-import type { ApiEnvelope, PythonBackend } from './backend';
+import { IPC_CHANNELS, type ApiResult, type BackendState, type IpcChannel } from '../shared/contract';
+import type { PythonBackend } from './backend';
 import { isAllowedExternal } from './security';
 
 const REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/;
@@ -16,12 +16,14 @@ const MAX_QUERY_LENGTH = 200;
 const MAX_DIFF_BYTES = 4 * 1024 * 1024;
 const MAX_BODY_BYTES = 512 * 1024;
 
-function invalid(message: string): ApiEnvelope<never> {
+function invalid(message: string): ApiResult<never> {
   return { success: false, data: null, error: { code: 'INVALID_INPUT', message } };
 }
 
 export function readRepo(value: unknown): string | null {
-  return typeof value === 'string' && REPO_PATTERN.test(value.trim()) ? value.trim() : null;
+  if (typeof value !== 'string') return null;
+  const repo = value.trim();
+  return REPO_PATTERN.test(repo) ? repo : null;
 }
 
 export function readPrNumber(value: unknown): number | null {
@@ -57,7 +59,8 @@ export function registerIpcHandlers(
 ): string[] {
   const registered: string[] = [];
 
-  const handle = (channel: string, listener: (...args: unknown[]) => Promise<ApiEnvelope<unknown>>) => {
+  type Response = ApiResult<unknown> | Promise<ApiResult<unknown>> | BackendState;
+  const handle = (channel: IpcChannel, listener: (...args: unknown[]) => Response) => {
     registered.push(channel);
     ipcMain.handle(channel, (_event, ...args) => listener(...args));
   };
@@ -68,7 +71,7 @@ export function registerIpcHandlers(
 
   handle(IPC_CHANNELS.reposList, () => backend.request('GET', '/api/repos'));
 
-  handle(IPC_CHANNELS.reposSearch, async (query) => {
+  handle(IPC_CHANNELS.reposSearch, (query) => {
     const text = readText(query, MAX_QUERY_LENGTH * 4);
     if (text === null || text.length > MAX_QUERY_LENGTH) {
       return invalid('The search query is not valid.');
@@ -76,7 +79,7 @@ export function registerIpcHandlers(
     return backend.request('POST', '/api/repos/search', { query: text });
   });
 
-  handle(IPC_CHANNELS.pullsList, async (repo) => {
+  handle(IPC_CHANNELS.pullsList, (repo) => {
     const value = readRepo(repo);
     if (!value) {
       return invalid('Repository must look like owner/repo.');
@@ -84,7 +87,7 @@ export function registerIpcHandlers(
     return backend.request('POST', '/api/pulls', { repo: value });
   });
 
-  handle(IPC_CHANNELS.pullsLoad, async (repo, number) => {
+  handle(IPC_CHANNELS.pullsLoad, (repo, number) => {
     const repoValue = readRepo(repo);
     const numberValue = readPrNumber(number);
     if (!repoValue) {
@@ -98,7 +101,7 @@ export function registerIpcHandlers(
 
   handle(IPC_CHANNELS.providersList, () => backend.request('GET', '/api/providers'));
 
-  handle(IPC_CHANNELS.reviewGenerate, async (input) => {
+  handle(IPC_CHANNELS.reviewGenerate, (input) => {
     if (typeof input !== 'object' || input === null) {
       return invalid('The review request is not valid.');
     }
@@ -117,7 +120,7 @@ export function registerIpcHandlers(
     });
   });
 
-  handle(IPC_CHANNELS.reviewPost, async (input) => {
+  handle(IPC_CHANNELS.reviewPost, (input) => {
     if (typeof input !== 'object' || input === null) {
       return invalid('The post request is not valid.');
     }
@@ -161,11 +164,7 @@ export function registerIpcHandlers(
     return { success: true, data: { opened: true }, error: null };
   });
 
-  // Synchronous product state for the renderer. Not an ApiEnvelope: the
-  // preload needs the raw BackendState so a missed push event cannot leave
-  // the UI on "starting" forever.
-  registered.push(IPC_CHANNELS.systemBackendState);
-  ipcMain.handle(IPC_CHANNELS.systemBackendState, () => backend.getState());
+  handle(IPC_CHANNELS.systemBackendState, () => backend.getState());
 
   return registered;
 }
